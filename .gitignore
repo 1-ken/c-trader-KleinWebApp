@@ -11,6 +11,7 @@ env/
 
 # Credentials
 credentials-dev.json
+.env
 
 # IDE
 .vscode/

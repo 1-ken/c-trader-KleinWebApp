@@ -1,412 +1,340 @@
 #!/usr/bin/env python
 
+import logging
+import json
+import datetime
+import calendar
 from klein import Klein
-from ctrader_open_api import Client, Protobuf, TcpProtocol, Auth, EndPoints
-from ctrader_open_api.endpoints import EndPoints
-from ctrader_open_api.messages.OpenApiCommonMessages_pb2 import *
+from twisted.internet import reactor
+from twisted.web.server import Site
+from twisted.web.static import File
+from twisted.python import log
+
+from config import Config
+from backend_state import backend_state
+from startup import schedule_startup
+from ctrader_open_api import Protobuf
 from ctrader_open_api.messages.OpenApiMessages_pb2 import *
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import *
-from templates import AddAccountsElement, ClientAreaElement
-import json
-from twisted.internet import endpoints, reactor
-from twisted.web.server import Site
-import sys
-from twisted.python import log
-from twisted.web.static import File
-import datetime
-from google.protobuf.json_format import MessageToJson
-import calendar
 
-host = "localhost"
-port = 8080
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
-credentialsFile = open("credentials-dev.json")
-credentials = json.load(credentialsFile)
-token = ""
-currentAccountId = None
+# Redirect Twisted logs to Python logging
+observer = log.PythonLoggingObserver("twisted")
+observer.start()
 
-auth = Auth(credentials["ClientId"], credentials["Secret"], f"http://{host}:{port}/redirect")
-authUri = auth.getAuthUri()
 app = Klein()
 
-@app.route('/')
-def root(request):
-    return AddAccountsElement(authUri)
 
-@app.route('/redirect')
-def redirect(request):
-    authCode = request.args.get(b"code", [None])[0]
-    if (authCode is not None and authCode != b""):
-        token = auth.getToken(authCode)
-        if "errorCode" in token and token["errorCode"] is not None:
-            return f'Error: {token["description"]}'
-        else:
-            return request.redirect(f'/client-area?token={token["access_token"]}')
-    else:
-        return "Error: Invalid/Empty Auth Code"
+# ============================================================================
+# Health & Status Endpoints
+# ============================================================================
 
-@app.route('/client-area')
-def clientArea(request):
-    global token
-    token = request.args.get(b"token", [None])[0]
-    if (token is None or token == b""):
-        return "Error: Invalid/Empty Token"
-    return ClientAreaElement()
+@app.route('/api/status')
+def api_status(request):
+    """Return backend health status."""
+    request.setHeader(b"Content-Type", b"application/json")
+
+    status = {
+        "ready": backend_state.is_backend_ready(),
+        "account_id": backend_state.current_account_id,
+        "accounts_authorized": backend_state.get_authorized_accounts(),
+        "symbols_cached": len(backend_state.symbol_cache)
+    }
+
+    return json.dumps(status).encode('utf-8')
+
+
+@app.route('/api/symbols')
+def api_symbols(request):
+    """
+    Endpoint to query cached symbols.
+    Usage:
+      /api/symbols - returns all cached symbols
+      /api/symbols?name=EURUSD - returns specific symbol
+    """
+    request.setHeader(b"Content-Type", b"application/json")
+
+    if not backend_state.is_backend_ready():
+        request.setResponseCode(503)
+        return json.dumps({"error": "Backend not ready"}).encode('utf-8')
+
+    # Check for name query parameter
+    name_param = request.args.get(b"name", [None])[0]
+
+    if name_param:
+        symbol_name = name_param.decode('utf-8').upper()
+        symbol_id = backend_state.get_symbol_id(symbol_name)
+
+        if symbol_id is None:
+            request.setResponseCode(404)
+            return json.dumps({"error": f"Symbol {symbol_name} not found"}).encode('utf-8')
+
+        return json.dumps({"name": symbol_name, "symbolId": symbol_id}).encode('utf-8')
+
+    # Return all cached symbols
+    symbols = backend_state.get_cached_symbols()
+    return json.dumps(symbols).encode('utf-8')
+
+
+# ============================================================================
+# Static Files
+# ============================================================================
 
 @app.route('/css/', branch=True)
 def css(request):
     return File("./css")
 
+
 @app.route('/js/', branch=True)
 def js(request):
     return File("./js")
 
-def onError(failure):
-    print("Message Error: \n", failure)
 
-def connected(client):
-    print("Client Connected")
-    request = ProtoOAApplicationAuthReq()
-    request.clientId = credentials["ClientId"]
-    request.clientSecret = credentials["Secret"]
-    deferred = client.send(request)
-    deferred.addErrback(onError)
+# ============================================================================
+# Helper Functions
+# ============================================================================
 
-def disconnected(client, reason):
-    print("Client Disconnected, reason: \n", reason)
+def check_backend_ready(request):
+    """Check if backend is ready, return error if not."""
+    if not backend_state.is_backend_ready():
+        request.setResponseCode(503)
+        return json.dumps({"error": "Backend not ready"}).encode('utf-8')
+    return None
 
-def onMessageReceived(client, message):
-    if message.payloadType == ProtoHeartbeatEvent().payloadType:
-        return
-    
-    # Handle account authorization success
-    if message.payloadType == ProtoOAAccountAuthRes().payloadType:
-        auth_res = Protobuf.extract(message)
-        account_id = auth_res.ctidTraderAccountId
-        if account_id not in authorizedAccounts:
-            authorizedAccounts.append(account_id)
-            print(f"Account {account_id} authorized successfully")
-    
-    # Handle real-time spot price events
-    elif message.payloadType == ProtoOASpotEvent().payloadType:
-        spot_event = Protobuf.extract(message)
-        event_data = {"symbolId": spot_event.symbolId}
-        if spot_event.HasField('timestamp'):
-            event_data["timestamp"] = spot_event.timestamp
-            event_data["time"] = str(datetime.datetime.fromtimestamp(spot_event.timestamp/1000))
-        if spot_event.HasField('bid'):
-            event_data["bid"] = spot_event.bid
-        if spot_event.HasField('ask'):
-            event_data["ask"] = spot_event.ask
-        # Parse trendbar data if present (from live trendbar subscription)
-        if spot_event.trendbar:
-            for tb in spot_event.trendbar:
-                low = tb.low / 100000.0
-                open_price = (tb.low + tb.deltaOpen) / 100000.0
-                high = (tb.low + tb.deltaHigh) / 100000.0
-                close = (tb.low + tb.deltaClose) / 100000.0
-                event_data["trendbar"] = {
-                    "period": ProtoOATrendbarPeriod.Name(tb.period),
-                    "open": open_price,
-                    "high": high,
-                    "low": low,
-                    "close": close,
-                    "volume": tb.volume
-                }
-        spotEvents.append(event_data)
-    else:
-        print("Client Received a Message: \n", message)
 
-spotEvents = []
-authorizedAccounts = []
+def resolve_symbol_id(symbol_or_id):
+    """
+    Resolve symbol by name or ID.
+    If input looks like a number, use it as ID.
+    Otherwise, look up in cache.
 
-def setAccount(accountId):
-    global currentAccountId
-    currentAccountId = int(accountId)
-    if currentAccountId not in authorizedAccounts:
-        return sendProtoOAAccountAuthReq()
-    return "Account already authorized"
+    Returns: symbolId (int) or None if not found
+    """
+    try:
+        # Try parsing as integer (direct Symbol ID)
+        return int(symbol_or_id)
+    except (ValueError, TypeError):
+        # Try looking up in cache by name
+        sid = backend_state.get_symbol_id(str(symbol_or_id).upper())
+        return sid
 
-def sendProtoOAVersionReq(clientMsgId = None):
+
+# ============================================================================
+# ProtoOA Request Functions (Refactored)
+# ============================================================================
+
+def send_request(request_obj, client_msg_id=None):
+    """
+    Send a protobuf request to cTrader.
+
+    Args:
+        request_obj: ProtoOA* request object
+        client_msg_id: Optional client message ID
+
+    Returns:
+        Deferred
+    """
+    if not backend_state.client:
+        logger.error("Client not initialized")
+        return None
+
+    deferred = backend_state.client.send(request_obj, clientMsgId=client_msg_id)
+    deferred.addErrback(lambda failure: logger.error(f"Request error: {failure}"))
+    return deferred
+
+
+def sendProtoOAVersionReq(client_msg_id=None):
     request = ProtoOAVersionReq()
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    return send_request(request, client_msg_id)
 
-def sendProtoOAGetAccountListByAccessTokenReq(clientMsgId = None):
+
+def sendProtoOAGetAccountListByAccessTokenReq(client_msg_id=None):
     request = ProtoOAGetAccountListByAccessTokenReq()
-    request.accessToken = token
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.accessToken = backend_state.access_token
+    return send_request(request, client_msg_id)
 
-def sendProtoOAAccountLogoutReq(clientMsgId = None):
+
+def sendProtoOAAccountLogoutReq(client_msg_id=None):
     request = ProtoOAAccountLogoutReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOAAccountAuthReq(clientMsgId = None):
+
+def sendProtoOAAccountAuthReq(client_msg_id=None):
     request = ProtoOAAccountAuthReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.accessToken = token
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    request.accessToken = backend_state.access_token
+    return send_request(request, client_msg_id)
 
-def sendProtoOAAssetListReq(clientMsgId = None):
+
+def sendProtoOAAssetListReq(client_msg_id=None):
     request = ProtoOAAssetListReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOAAssetClassListReq(clientMsgId = None):
+
+def sendProtoOAAssetClassListReq(client_msg_id=None):
     request = ProtoOAAssetClassListReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOASymbolCategoryListReq(clientMsgId = None):
+
+def sendProtoOASymbolCategoryListReq(client_msg_id=None):
     request = ProtoOASymbolCategoryListReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOASymbolsListReq(includeArchivedSymbols = False, clientMsgId = None):
+
+def sendProtoOASymbolsListReq(include_archived_symbols=False, client_msg_id=None):
     request = ProtoOASymbolsListReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.includeArchivedSymbols = includeArchivedSymbols if type(includeArchivedSymbols) is bool else bool(includeArchivedSymbols)
-    deferred = client.send(request)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    request.includeArchivedSymbols = bool(include_archived_symbols)
+    return send_request(request, client_msg_id)
 
-def sendProtoOATraderReq(clientMsgId = None):
+
+def sendProtoOATraderReq(client_msg_id=None):
     request = ProtoOATraderReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOASubscribeSpotsReq(symbolId, clientMsgId = None):
+
+def sendProtoOASubscribeSpotsReq(symbol_id_or_name, client_msg_id=None):
+    """Subscribe to spot prices. Accepts symbol ID or name."""
     request = ProtoOASubscribeSpotsReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.symbolId.append(int(symbolId))
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
 
-def sendProtoOAUnsubscribeSpotsReq(symbolId, clientMsgId = None):
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
+
+    request.symbolId.append(int(symbol_id))
+    return send_request(request, client_msg_id)
+
+
+def sendProtoOAUnsubscribeSpotsReq(symbol_id_or_name, client_msg_id=None):
+    """Unsubscribe from spot prices. Accepts symbol ID or name."""
     request = ProtoOAUnsubscribeSpotsReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.symbolId.append(int(symbolId))
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
 
-def sendProtoOASubscribeLiveTrendbarReq(symbolId, period, clientMsgId = None):
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
+
+    request.symbolId.append(int(symbol_id))
+    return send_request(request, client_msg_id)
+
+
+def sendProtoOASubscribeLiveTrendbarReq(symbol_id_or_name, period, client_msg_id=None):
+    """Subscribe to live trendbar. Accepts symbol ID or name."""
     request = ProtoOASubscribeLiveTrendbarReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.symbolId = int(symbolId)
+    request.ctidTraderAccountId = backend_state.current_account_id
+
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
+
+    request.symbolId = int(symbol_id)
+
     try:
         request.period = int(period)
     except ValueError:
         request.period = ProtoOATrendbarPeriod.Value(period)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
 
-def sendProtoOAUnsubscribeLiveTrendbarReq(symbolId, period, clientMsgId = None):
+    return send_request(request, client_msg_id)
+
+
+def sendProtoOAUnsubscribeLiveTrendbarReq(symbol_id_or_name, period, client_msg_id=None):
+    """Unsubscribe from live trendbar. Accepts symbol ID or name."""
     request = ProtoOAUnsubscribeLiveTrendbarReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.symbolId = int(symbolId)
+    request.ctidTraderAccountId = backend_state.current_account_id
+
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
+
+    request.symbolId = int(symbol_id)
+
     try:
         request.period = int(period)
     except ValueError:
         request.period = ProtoOATrendbarPeriod.Value(period)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
 
-def sendProtoOAReconcileReq(clientMsgId = None):
+    return send_request(request, client_msg_id)
+
+
+def sendProtoOAReconcileReq(client_msg_id=None):
     request = ProtoOAReconcileReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    request.ctidTraderAccountId = backend_state.current_account_id
+    return send_request(request, client_msg_id)
 
-def sendProtoOAGetTrendbarsReq(weeks, period, symbolId, clientMsgId = None):
+
+def sendProtoOAGetTrendbarsReq(weeks, period, symbol_id_or_name, client_msg_id=None):
+    """Get historical trendbar data. Accepts symbol ID or name."""
     request = ProtoOAGetTrendbarsReq()
-    request.ctidTraderAccountId = currentAccountId
+    request.ctidTraderAccountId = backend_state.current_account_id
     request.period = ProtoOATrendbarPeriod.Value(period)
-    request.fromTimestamp = int(calendar.timegm((datetime.datetime.utcnow() - datetime.timedelta(weeks=int(weeks))).utctimetuple())) * 1000
+    request.fromTimestamp = int(calendar.timegm(
+        (datetime.datetime.utcnow() - datetime.timedelta(weeks=int(weeks))).utctimetuple()
+    )) * 1000
     request.toTimestamp = int(calendar.timegm(datetime.datetime.utcnow().utctimetuple())) * 1000
-    request.symbolId = int(symbolId)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
 
-def sendProtoOAGetTickDataReq(days, quoteType, symbolId, clientMsgId = None):
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
+
+    request.symbolId = int(symbol_id)
+    return send_request(request, client_msg_id)
+
+
+def sendProtoOAGetTickDataReq(days, quote_type, symbol_id_or_name, client_msg_id=None):
+    """Get historical tick data. Accepts symbol ID or name."""
     request = ProtoOAGetTickDataReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.type = ProtoOAQuoteType.Value(quoteType.upper())
-    request.fromTimestamp = int(calendar.timegm((datetime.datetime.utcnow() - datetime.timedelta(days=int(days))).utctimetuple())) * 1000
+    request.ctidTraderAccountId = backend_state.current_account_id
+    request.type = ProtoOAQuoteType.Value(quote_type.upper())
+    request.fromTimestamp = int(calendar.timegm(
+        (datetime.datetime.utcnow() - datetime.timedelta(days=int(days))).utctimetuple()
+    )) * 1000
     request.toTimestamp = int(calendar.timegm(datetime.datetime.utcnow().utctimetuple())) * 1000
-    request.symbolId = int(symbolId)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
 
-def sendProtoOANewOrderReq(symbolId, orderType, tradeSide, volume, price = None, clientMsgId = None):
-    request = ProtoOANewOrderReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.symbolId = int(symbolId)
-    request.orderType = ProtoOAOrderType.Value(orderType.upper())
-    request.tradeSide = ProtoOATradeSide.Value(tradeSide.upper())
-    request.volume = int(volume) * 100
-    if request.orderType == ProtoOAOrderType.LIMIT:
-        request.limitPrice = float(price)
-    elif request.orderType == ProtoOAOrderType.STOP:
-        request.stopPrice = float(price)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+    symbol_id = resolve_symbol_id(symbol_id_or_name)
+    if symbol_id is None:
+        logger.error(f"Symbol not found: {symbol_id_or_name}")
+        return None
 
-def sendNewMarketOrder(symbolId, tradeSide, volume, clientMsgId = None):
-    return sendProtoOANewOrderReq(symbolId, "MARKET", tradeSide, volume, clientMsgId = clientMsgId)
+    request.symbolId = int(symbol_id)
+    return send_request(request, client_msg_id)
 
-def sendNewLimitOrder(symbolId, tradeSide, volume, price, clientMsgId = None):
-    return sendProtoOANewOrderReq(symbolId, "LIMIT", tradeSide, volume, price, clientMsgId)
 
-def sendNewStopOrder(symbolId, tradeSide, volume, price, clientMsgId = None):
-    return sendProtoOANewOrderReq(symbolId, "STOP", tradeSide, volume, price, clientMsgId)
+# ============================================================================
+# Application Startup
+# ============================================================================
 
-def sendProtoOAClosePositionReq(positionId, volume, clientMsgId = None):
-    request = ProtoOAClosePositionReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.positionId = int(positionId)
-    request.volume = int(volume) * 100
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+if __name__ == '__main__':
+    try:
+        logger.info("Starting cTrader Backend...")
+        logger.info(f"Server: {Config.SERVER_HOST}:{Config.SERVER_PORT}")
 
-def sendProtoOACancelOrderReq(orderId, clientMsgId = None):
-    request = ProtoOACancelOrderReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.orderId = int(orderId)
-    deferred = client.send(request, clientMsgId = clientMsgId)
-    deferred.addErrback(onError)
-    return deferred
+        # Schedule startup sequence to run after reactor initialization
+        schedule_startup()
 
-def sendProtoOADealOffsetListReq(dealId, clientMsgId=None):
-    request = ProtoOADealOffsetListReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.dealId = int(dealId)
-    deferred = client.send(request, clientMsgId=clientMsgId)
-    deferred.addErrback(onError)
+        # Start the Klein web server
+        logger.info(f"Starting Klein web server...")
+        site = Site(app.resource())
+        reactor.listenTCP(Config.SERVER_PORT, site, interface=Config.SERVER_HOST)
+        reactor.run()
 
-def sendProtoOAGetPositionUnrealizedPnLReq(clientMsgId=None):
-    request = ProtoOAGetPositionUnrealizedPnLReq()
-    request.ctidTraderAccountId = currentAccountId
-    deferred = client.send(request, clientMsgId=clientMsgId)
-    deferred.addErrback(onError)
-
-def sendProtoOAOrderDetailsReq(orderId, clientMsgId=None):
-    request = ProtoOAOrderDetailsReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.orderId = int(orderId)
-    deferred = client.send(request, clientMsgId=clientMsgId)
-    deferred.addErrback(onError)
-
-def sendProtoOAOrderListByPositionIdReq(positionId, fromTimestamp=None, toTimestamp=None, clientMsgId=None):
-    request = ProtoOAOrderListByPositionIdReq()
-    request.ctidTraderAccountId = currentAccountId
-    request.positionId = int(positionId)
-    deferred = client.send(request, fromTimestamp=fromTimestamp, toTimestamp=toTimestamp, clientMsgId=clientMsgId)
-    deferred.addErrback(onError)
-
-commands = {
-    "setAccount": setAccount,
-    "ProtoOAVersionReq": sendProtoOAVersionReq,
-    "ProtoOAGetAccountListByAccessTokenReq": sendProtoOAGetAccountListByAccessTokenReq,
-    "ProtoOAAssetListReq": sendProtoOAAssetListReq,
-    "ProtoOAAssetClassListReq": sendProtoOAAssetClassListReq,
-    "ProtoOASymbolCategoryListReq": sendProtoOASymbolCategoryListReq,
-    "ProtoOASymbolsListReq": sendProtoOASymbolsListReq,
-    "ProtoOATraderReq": sendProtoOATraderReq,
-    "ProtoOASubscribeSpotsReq": sendProtoOASubscribeSpotsReq,
-    "ProtoOAUnsubscribeSpotsReq": sendProtoOAUnsubscribeSpotsReq,
-    "ProtoOASubscribeLiveTrendbarReq": sendProtoOASubscribeLiveTrendbarReq,
-    "ProtoOAUnsubscribeLiveTrendbarReq": sendProtoOAUnsubscribeLiveTrendbarReq,
-    "ProtoOAReconcileReq": sendProtoOAReconcileReq,
-    "ProtoOAGetTrendbarsReq": sendProtoOAGetTrendbarsReq,
-    "ProtoOAGetTickDataReq": sendProtoOAGetTickDataReq,
-    "NewMarketOrder": sendNewMarketOrder,
-    "NewLimitOrder": sendNewLimitOrder,
-    "NewStopOrder": sendNewStopOrder,
-    "ClosePosition": sendProtoOAClosePositionReq,
-    "CancelOrder": sendProtoOACancelOrderReq,
-    "DealOffsetList": sendProtoOADealOffsetListReq,
-    "GetPositionUnrealizedPnL": sendProtoOAGetPositionUnrealizedPnLReq,
-    "OrderDetails": sendProtoOAOrderDetailsReq,
-    "OrderListByPositionId": sendProtoOAOrderListByPositionIdReq,
-}
-
-def encodeResult(result):
-    if result is None:
-        return b'{"result": "No response"}'
-    if type(result) is str:
-        return f'{{"result": "{result}"}}'.encode(encoding = 'UTF-8')
-    else:
-        return MessageToJson(Protobuf.extract(result)).encode(encoding = 'UTF-8')
-
-@app.route('/get-spots')
-def getSpots(request):
-    request.responseHeaders.addRawHeader(b"content-type", b"application/json")
-    global spotEvents
-    events = spotEvents[:]
-    spotEvents = []
-    return json.dumps(events).encode('UTF-8')
-
-@app.route('/get-data')
-def getData(request):
-    request.responseHeaders.addRawHeader(b"content-type", b"application/json")
-    token = request.args.get(b"token", [None])[0]
-    result = ""
-    if (token is None or token == b""):
-        result = "Invalid Token"
-    command = request.args.get(b"command", [None])[0]
-    if (command is None or command == b""):
-        result = f"Invalid Command: {command}"
-    commandSplit = command.decode('UTF-8').split(" ")
-    print(commandSplit)
-    if (commandSplit[0] not in commands):
-        result = f"Invalid Command: {commandSplit[0]}"
-    else:
-        parameters = commandSplit[1:]
-        print(parameters)
-        result = commands[commandSplit[0]](*parameters)
-        result.addCallback(encodeResult)
-    if type(result) is str:
-        result = encodeResult(result)
-    print(result)
-    return result
-
-log.startLogging(sys.stdout)
-
-client = Client(EndPoints.PROTOBUF_LIVE_HOST if credentials["Host"].lower() == "live" else EndPoints.PROTOBUF_DEMO_HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
-client.setConnectedCallback(connected)
-client.setDisconnectedCallback(disconnected)
-client.setMessageReceivedCallback(onMessageReceived)
-client.startService()
-
-endpoint_description = f"tcp6:port={port}:interface={host}"
-endpoint = endpoints.serverFromString(reactor, endpoint_description)
-site = Site(app.resource())
-site.displayTracebacks = True
-
-endpoint.listen(site)
-reactor.run()
+    except Exception as e:
+        logger.error(f"Failed to start application: {e}", exc_info=True)
+        import sys
+        sys.exit(1)
